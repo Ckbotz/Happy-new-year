@@ -7,8 +7,7 @@
 <style>
   * { margin:0; padding:0; box-sizing:border-box; }
   body { background:#000; overflow:hidden; font-family:Georgia, 'Times New Roman', serif; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
-  canvas { position:fixed; left:0; top:0; pointer-events:none; }
-  .flash { position:fixed; left:-60vmax; top:-60vmax; width:120vmax; height:120vmax; opacity:0; pointer-events:none; will-change:transform,opacity; }
+  canvas { position:fixed; left:0; top:0; width:100%; height:100%; display:block; }
   button {
     position:fixed; left:50%; bottom:4%; transform:translateX(-50%); z-index:2;
     padding:15px 40px; font:bold 19px Georgia, serif; color:#1a0d00; white-space:nowrap;
@@ -22,21 +21,15 @@
   #ring.run { opacity:.85; }
   #ring.run circle { animation:drain 10s linear forwards; }
   @keyframes drain { to { stroke-dashoffset:289; } }
-  #num { opacity:0; transition:opacity .7s; will-change:opacity; }
-  #num.show { opacity:1; }
   #wish { position:fixed; left:0; width:100%; text-align:center; opacity:0; pointer-events:none; transform:translateY(-100%) scale(.6);
-    font-size:min(12vw,9vh); line-height:1.2; color:#ffd36b; text-shadow:0 0 18px #ff8a00;
+    font-size:min(12vw,9vh); line-height:1.2; color:#ffe2a0; text-shadow:0 0 18px #ff8a00, 0 2px 4px #000;
     transition:opacity 1s, transform 1s cubic-bezier(.2,1.4,.4,1); will-change:transform,opacity; }
   #wish.show { opacity:1; transform:translateY(-100%) scale(1); }
   #hint { position:fixed; top:3%; width:100%; text-align:center; color:#fff7; font-size:14px; pointer-events:none; }
 </style>
 </head>
 <body>
-<canvas id="bg"></canvas>
-<div class="flash"></div><div class="flash"></div><div class="flash"></div>
-<canvas id="water"></canvas>
-<canvas id="fx"></canvas>
-<canvas id="num"></canvas>
+<canvas id="sky"></canvas>
 <svg id="ring" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="46"/></svg>
 <div id="count"></div>
 <div id="wish" aria-live="polite" aria-label="Happy New Year 2027"></div>
@@ -45,59 +38,344 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const bg = $('bg'), fx = $('fx'), water = $('water'), num = $('num'), btn = $('btn'), count = $('count'), wish = $('wish'), ring = $('ring');
-const b = bg.getContext('2d'), c = fx.getContext('2d'), wc = water.getContext('2d'), nc = num.getContext('2d');
-const flashEls = [...document.querySelectorAll('.flash')];
+const cv = $('sky'), btn = $('btn'), count = $('count'), wish = $('wish'), ring = $('ring');
+const gl = cv.getContext('webgl2', {alpha: false, antialias: false, depth: false, powerPreference: 'high-performance'});
 const rand = (a, z) => a + Math.random() * (z - a);
-const TYPES = ['peony', 'chrys', 'ring', 'heart', 'willow', 'double', 'palm', 'crossette', 'star', 'glitter'];
-const MAX = 1500;
-let W = 0, H = 0, D = 1, WL = 0, rockets = [], sparks = [], timers = [];
-let digits = [], flight = [], flightAge = 0, showDigits = false;
-let quality = 1, frameAvg = 16.7, flashNo = 0;
+const pick = a => a[Math.random() * a.length | 0];
 
-/* ---------- static scenery: drawn once, never per frame ---------- */
-function sizeCanvas(el, w, h, scale) {
-  el.width = Math.max(1, Math.round(w * scale)); el.height = Math.max(1, Math.round(h * scale));
-  el.style.width = w + 'px'; el.style.height = h + 'px';
+let W = 0, H = 0, D = 1, S = 0, HZ = 0, now = 0;
+let quality = 1, frameAvg = 16.7, timers = [];
+
+/* ================= shaders ================= */
+const QUAD_VS = `#version 300 es
+out vec2 uv;
+void main(){ vec2 p = vec2((gl_VertexID<<1)&2, gl_VertexID&2); uv = p; gl_Position = vec4(p*2.-1., 0, 1); }`;
+
+// every spark is one soft capsule from its last position to its new one
+const SPARK_VS = `#version 300 es
+layout(location=0) in vec4 seg; layout(location=1) in vec4 wc;
+uniform vec2 res;
+out vec2 q; out float len; out float rad; out vec3 col;
+void main(){
+  vec2 a = seg.xy, b = seg.zw, d = b - a;
+  len = length(d); vec2 t = len > .001 ? d/len : vec2(1,0), n = vec2(-t.y, t.x);
+  rad = wc.x; col = wc.yzw;
+  float x = (gl_VertexID & 1) == 0 ? -rad : len + rad;
+  float y = (gl_VertexID & 2) == 0 ? -rad : rad;
+  q = vec2(x, y);
+  vec2 p = a + t*x + n*y;
+  gl_Position = vec4(p.x/res.x*2.-1., 1.-p.y/res.y*2., 0, 1);
+}`;
+const SPARK_FS = `#version 300 es
+precision mediump float;
+in vec2 q; in float len; in float rad; in vec3 col; out vec4 o;
+void main(){
+  float d = length(vec2(q.x - clamp(q.x, 0., len), q.y)) / rad;
+  float g = max(0., exp(-d*d*5.) - .0067);
+  o = vec4(col*g, 1);
+}`;
+
+const SMOKE_VS = `#version 300 es
+layout(location=0) in vec4 pos; layout(location=1) in vec4 rgba;
+uniform vec2 res;
+out vec2 uv; out vec4 c;
+void main(){
+  vec2 k = vec2((gl_VertexID&1)==0 ? -1. : 1., (gl_VertexID&2)==0 ? -1. : 1.);
+  float s = sin(pos.w), co = cos(pos.w);
+  vec2 p = pos.xy + mat2(co, s, -s, co) * k * pos.z;
+  uv = k*.5+.5; c = rgba;
+  gl_Position = vec4(p.x/res.x*2.-1., 1.-p.y/res.y*2., 0, 1);
+}`;
+const SMOKE_FS = `#version 300 es
+precision mediump float;
+in vec2 uv; in vec4 c; uniform sampler2D tex; out vec4 o;
+void main(){ float a = texture(tex, uv).a * c.a; o = vec4(c.rgb*a, a); }`;
+
+const COPY_FS = `#version 300 es
+precision mediump float;
+in vec2 uv; uniform sampler2D tex; uniform vec2 px; uniform float gain; out vec4 o;
+void main(){
+  vec3 s = texture(tex, uv + px*vec2(-1,-1)).rgb + texture(tex, uv + px*vec2(1,-1)).rgb
+         + texture(tex, uv + px*vec2(-1, 1)).rgb + texture(tex, uv + px*vec2(1, 1)).rgb;
+  o = vec4(s*.25*gain, 1);
+}`;
+const FLAT_FS = `#version 300 es
+precision mediump float;
+uniform vec4 color; out vec4 o; void main(){ o = color; }`;
+
+const SCENE_FS = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D trail, bloom, smoke, city;
+uniform vec2 res; uniform float hz, time;
+uniform vec3 lp[6], lc[6];
+
+float hash(vec2 p){ vec3 a = fract(vec3(p.xyx)*.1031); a += dot(a, a.yzx+33.33); return fract((a.x+a.y)*a.z); }
+float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+1.), f.x), f.y); }
+vec2 fb(vec2 p){ return vec2(p.x/res.x, 1. - p.y/res.y); }
+vec3 fire(vec2 p){ return texture(trail, fb(p)).rgb + texture(bloom, fb(p)).rgb*.5; }
+
+vec3 glowAt(vec2 p){
+  vec3 g = vec3(0); float r = min(res.x, res.y);
+  for(int i=0;i<6;i++){ vec2 d = (p - lp[i].xy)/(r*.55); g += lc[i]*lp[i].z/(1. + dot(d,d)*3.); }
+  return g;
 }
-
-function resize() {
-  // phones fire resize when the address bar slides; ignore those
-  if (innerWidth === W && Math.abs(innerHeight - H) < 140) return;
-  W = innerWidth; H = innerHeight; WL = Math.round(H * .84);
-  D = Math.min(devicePixelRatio || 1, 1.5);
-  if (W * H * D * D > 2200000) D = Math.max(1, Math.sqrt(2200000 / (W * H)));
-  sizeCanvas(bg, W, H, D); sizeCanvas(fx, W, H, D); sizeCanvas(num, W, H, D);
-  sizeCanvas(water, W, H - WL, .35); water.style.top = WL + 'px';
-  b.setTransform(D, 0, 0, D, 0, 0); c.setTransform(D, 0, 0, D, 0, 0); nc.setTransform(D, 0, 0, D, 0, 0);
-  drawScenery();
-  prepareDigits();
-  if (showDigits) { flight = []; num.classList.add('show'); }
-}
-
-function drawScenery() {
-  const sky = b.createLinearGradient(0, 0, 0, WL);
-  sky.addColorStop(0, '#000'); sky.addColorStop(1, '#0a1030');
-  b.fillStyle = sky; b.fillRect(0, 0, W, WL);
-  b.fillStyle = '#02050f'; b.fillRect(0, WL, W, H - WL);
-  for (let i = 0; i < 220; i++) {
-    b.fillStyle = `rgba(255,255,255,${rand(.2, .7)})`;
-    b.beginPath(); b.arc(rand(0, W), rand(0, WL * .9), rand(.3, 1.2), 0, 6.3); b.fill();
+vec3 sky(vec2 p){
+  float t = clamp(p.y/hz, 0., 1.);
+  vec3 c = mix(vec3(.0015,.002,.007), vec3(.012,.018,.042), t*t);
+  c += vec3(.05,.024,.012) * pow(t, 9.);                      // city haze on the horizon
+  vec2 cell = floor(p/3.);
+  float h = hash(cell);
+  if(h > .9965){
+    float d = length(fract(p/3.) - .5);
+    c += vec3(.75,.8,1.) * smoothstep(.5,.05,d) * (h-.9965)*110. * (.7+.3*sin(time*2.+h*900.)) * (1.-t*.8);
   }
-  for (let x = 0; x < W;) {
-    const w = rand(22, 55), h = rand(H * .03, H * .13);
-    b.fillStyle = '#04050b'; b.fillRect(x, WL - h, w, h);
-    for (let i = 5; i < w - 6; i += 9)
-      for (let j = 8; j < h - 6; j += 12)
-        if (Math.random() < .22) {
-          b.fillStyle = '#c9a14a'; b.fillRect(x + i, WL - h + j, 3, 4);
-          b.fillStyle = 'rgba(201,161,74,.2)'; b.fillRect(x + i, WL + (h - j) * .45, 3, 2);
-        }
-    x += w + 2;
+  return c + glowAt(p)*.045;
+}
+vec3 above(vec2 p){
+  vec3 c = sky(p);
+  vec4 s = texture(smoke, fb(p));
+  c = c*(1.-s.a) + s.rgb;
+  c += fire(p);
+  vec4 b = texture(city, p/res);
+  vec3 bc = b.rgb/max(b.a, .001);
+  bc += glowAt(p) * .012;
+  return mix(c, bc, b.a);
+}
+void main(){
+  vec2 p = vec2(uv.x*res.x, (1.-uv.y)*res.y);
+  vec3 c;
+  if(p.y < hz) c = above(p);
+  else {
+    float d = p.y - hz, depth = d/(res.y - hz);
+    float w = noise(vec2(p.x*.018, d*.16 - time*1.3)) + noise(vec2(p.x*.06 + time*.7, d*.35 - time*2.1))*.5 - .75;
+    float dx = w*(3. + depth*26.);
+    float my = hz - d*4.6 + w*(5. + depth*34.);
+    vec3 r = vec3(0); float sm = 5. + depth*26.;
+    for(int i=-2;i<=2;i++){
+      vec2 q = vec2(p.x + dx, my + float(i)*sm);
+      r += above(vec2(q.x, min(q.y, hz-1.)));
+    }
+    r /= 5.;
+    float glint = .72 + .55*smoothstep(-.25, .6, w);
+    c = r * mix(1., .6, depth) * glint * vec3(.85,.92,1.) + vec3(.001,.003,.008) + glowAt(vec2(p.x + dx*3., hz*.6))*.035*glint;
+  }
+  c = 1. - exp(-c*1.35);                                       // film-like tone map
+  c = pow(c, vec3(.93));
+  o = vec4(c + (hash(p + fract(time)) - .5)/255., 1);          // dither: no banding
+}`;
+
+/* ================= GL setup ================= */
+let P = {}, U = {}, sparkVAO, sparkBuf, smokeVAO, smokeBuf, emptyVAO, noiseTex, cityTex;
+let trailT, smokeT, mips = [], fmt;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name.replace('[0]', '')] = gl.getUniformLocation(p, name);
+  }
+  return {p, u};
+}
+function instanced(data) {
+  const vao = gl.createVertexArray(), buf = gl.createBuffer();
+  gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+  for (let i = 0; i < 2; i++) {
+    gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16); gl.vertexAttribDivisor(i, 1);
+  }
+  return [vao, buf];
+}
+function texture(source) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  return t;
+}
+function target(w, h) {
+  const t = gl.createTexture(), f = gl.createFramebuffer();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, fmt.internal, w, h, 0, gl.RGBA, fmt.type, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  return {t, f, w, h};
+}
+const drop = r => { if (r) { gl.deleteTexture(r.t); gl.deleteFramebuffer(r.f); } };
+
+function initGL() {
+  const hdr = !!gl.getExtension('EXT_color_buffer_float');
+  fmt = hdr ? {internal: gl.RGBA16F, type: gl.HALF_FLOAT, hdr} : {internal: gl.RGBA8, type: gl.UNSIGNED_BYTE, hdr};
+  P = {spark: program(SPARK_VS, SPARK_FS), smoke: program(SMOKE_VS, SMOKE_FS), copy: program(QUAD_VS, COPY_FS),
+       flat: program(QUAD_VS, FLAT_FS), scene: program(QUAD_VS, SCENE_FS)};
+  emptyVAO = gl.createVertexArray();
+  [sparkVAO, sparkBuf] = instanced(inst);
+  [smokeVAO, smokeBuf] = instanced(smokeInst);
+
+  const n = document.createElement('canvas'); n.width = n.height = 128;
+  const x = n.getContext('2d');
+  for (let i = 0; i < 70; i++) {                              // lumpy cloud sprite
+    const a = rand(0, 6.28), d = Math.sqrt(Math.random()) * 40, r = rand(8, 24), px = 64 + Math.cos(a) * d, py = 64 + Math.sin(a) * d;
+    const g = x.createRadialGradient(px, py, 0, px, py, r);
+    g.addColorStop(0, 'rgba(255,255,255,.14)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g; x.fillRect(px - r, py - r, r * 2, r * 2);
+  }
+  noiseTex = texture(n);
+}
+
+/* ================= city skyline (drawn once per size) ================= */
+function drawCity() {
+  const o = document.createElement('canvas');
+  o.width = Math.round(W * D); o.height = Math.round(H * D);
+  const x = o.getContext('2d'); x.scale(D, D);
+  for (const [col, lo, hi, lit] of [['#060912', .035, .12, .1], ['#020307', .012, .075, .2]]) {
+    for (let bx = rand(-20, 0); bx < W;) {
+      const w = rand(18, 50), h = H * rand(lo, hi) * (Math.random() < .08 ? 1.5 : 1), top = HZ - h;
+      x.fillStyle = col; x.fillRect(bx, top, w, h);
+      if (Math.random() < .35) x.fillRect(bx + w * .3, top - 6, w * .4, 6);
+      if (Math.random() < .18) { x.fillRect(bx + w * .5, top - 18, 1, 18); x.fillStyle = '#ff3b30'; x.fillRect(bx + w * .5 - .5, top - 19, 2, 2); }
+      for (let i = 4; i < w - 4; i += 6)
+        for (let j = 6; j < h - 5; j += 8)
+          if (Math.random() < lit) {
+            x.fillStyle = pick(['#a8802f', '#c79a48', '#7d93ad', '#6e5420']);
+            x.fillRect(bx + i, top + j, 2, 3);
+          }
+      bx += w + rand(0, 3);
+    }
+  }
+  x.fillStyle = '#010204'; x.fillRect(0, HZ - 3, W, 3);
+  x.fillStyle = '#ffd78a';
+  for (let lx = 6; lx < W; lx += rand(14, 30)) x.fillRect(lx, HZ - 4, 2, 2);
+  if (cityTex) gl.deleteTexture(cityTex);
+  cityTex = texture(o);
+}
+
+/* ================= particles (fixed pools: no garbage, no stutter) ================= */
+const MAX = 9000, N = 24;
+const X = 0, Y = 1, Z = 2, VX = 3, VY = 4, VZ = 5, SX = 6, SY = 7, CX = 8, CY = 9, LIFE = 10, LMAX = 11,
+      R = 12, G = 13, B = 14, R2 = 15, G2 = 16, B2 = 17, DRAG = 18, GRAV = 19, WID = 20, INT = 21, FLAG = 22, EMIT = 23;
+const TWINKLE = 1, CRACKLE = 2, SPLIT = 4, TAIL = 8, DIGIT = 16;
+const part = new Float32Array(MAX * N), inst = new Float32Array(MAX * 8);
+let np = 0;
+
+function spark(cx, cy, x, y, z, vx, vy, vz, life, col, col2, drag, grav, wid, int, flag) {
+  if (np >= MAX) return;
+  const i = np++ * N, k = focal() / (focal() + z);
+  part.set([x, y, z, vx, vy, vz, cx + x * k, cy + y * k, cx, cy, life, life,
+    col[0], col[1], col[2], col2[0], col2[1], col2[2], drag, grav, wid, int, flag, Math.random()], i);
+}
+const focal = () => S * 1.5;
+
+// colours of real pyrotechnic compounds
+const RED = [1, .1, .07], GREEN = [.12, 1, .32], BLUE = [.16, .32, 1], GOLD = [1, .58, .16], SILVER = [.82, .88, 1],
+      PURPLE = [.62, .2, 1], PINK = [1, .22, .52], AMBER = [1, .36, .04], AQUA = [.1, .82, .95], WHITE = [1, .95, .85];
+const SHELLS = [RED, GREEN, BLUE, GOLD, SILVER, PURPLE, PINK, AQUA, AMBER];
+const TYPES = ['peony', 'chrys', 'ring', 'heart', 'willow', 'double', 'palm', 'crossette', 'star', 'glitter', 'crackle'];
+
+/* ================= lights and smoke ================= */
+const lights = [], puffs = [], MAXPUFF = 140, smokeInst = new Float32Array(MAXPUFF * 8);
+const lpos = new Float32Array(18), lcol = new Float32Array(18);
+
+function addLight(x, y, col, power, fade) {
+  lights.push({x, y, col, power, fade});
+  if (lights.length > 6) lights.shift();
+}
+function puff(x, y, size, life, alpha) {
+  if (puffs.length >= MAXPUFF) puffs.shift();
+  puffs.push({x, y, vx: rand(-4, 10), vy: rand(-6, 3), size, age: 0, life, alpha, rot: rand(0, 6.28), spin: rand(-.15, .15)});
+}
+
+/* ================= shells ================= */
+let rockets = [];
+const RISE = 1.2;
+
+function launch(type = pick(TYPES), tx = rand(W * .12, W * .88), ty = rand(H * .1, H * .42), quiet = false) {
+  if (rockets.length > 14) return;
+  const x = tx + rand(-W * .1, W * .1);
+  rockets.push({x, y: HZ, sx: x, tx, ty, t: 0, type, wob: rand(0, 6.28), smoke: 0, dust: 0});
+  addLight(x, HZ, AMBER, .35, 7);
+  if (!quiet) sndLaunch(x / W * 2 - 1);
+}
+
+function explode(x, y, type) {
+  const col = pick(SHELLS);
+  let col2 = pick(SHELLS); if (col2 === col) col2 = WHITE;
+  const big = type === 'kamuro' ? 1.3 : type === 'crossette' ? .75 : rand(.88, 1.12);
+  const radius = S * .3 * big;
+  const light = type === 'willow' || type === 'kamuro' || type === 'palm' ? GOLD : type === 'heart' ? PINK : col;
+  addLight(x, y, light, 2.4 * big, 2.6);
+  sndBoom(x / W * 2 - 1, type);
+
+  spark(x, y, 0, 0, 0, 0, 0, 0, .14, WHITE, WHITE, 0, 0, S * .075, 2.2, 0);   // break flash
+  for (let i = 0; i < 40 * quality; i++) {
+    const a = rand(0, 6.28), v = rand(.2, 1.1) * radius * 3;
+    spark(x, y, 0, 0, 0, Math.cos(a) * v, Math.sin(a) * v, 0, rand(.08, .28), WHITE, AMBER, 4, 0, 1.6, 1.6, 0);
+  }
+  for (let i = 0; i < 7; i++) puff(x + rand(-.5, .5) * radius, y + rand(-.5, .5) * radius, radius * rand(.35, .65), rand(6, 10), .45);
+
+  const base = {palm: 13, crossette: 36, willow: 130, kamuro: 220, ring: 90, heart: 120, star: 120, chrys: 190, double: 260}[type] || 240;
+  const n = Math.max(12, base * (type === 'palm' || type === 'crossette' ? 1 : quality) | 0);
+  const spin = rand(0, 6.28), yaw = rand(-.5, .5), tilt = rand(.5, 1.25);
+
+  for (let i = 0; i < n; i++) {
+    const a = i / n * Math.PI * 2;
+    // even spread over a sphere (golden angle)
+    const uz = 1 - 2 * (i + .5) / n, rr = Math.sqrt(1 - uz * uz), th = i * 2.39996 + spin;
+    let dx = Math.cos(th) * rr, dy = Math.sin(th) * rr, dz = uz;
+    let drag = 2.1, grav = S * .12, life = rand(1.5, 2), wid = 2.3, int = 1.5, flag = 0, c1 = col, c2 = col;
+    let speed = rand(.94, 1.04);
+
+    if (type === 'peony') { c2 = col2; }
+    else if (type === 'chrys') { flag = TAIL; life = rand(1.7, 2.2); c2 = GOLD; }
+    else if (type === 'ring') {
+      dx = Math.cos(a); dy = Math.sin(a) * Math.cos(tilt); dz = Math.sin(a) * Math.sin(tilt);
+      [dx, dy] = [dx * Math.cos(yaw) - dy * Math.sin(yaw), dx * Math.sin(yaw) + dy * Math.cos(yaw)];
+      int = 2; wid = 2.6;
+    } else if (type === 'star' || type === 'heart') {
+      if (type === 'heart') {
+        dx = Math.sin(a) ** 3;
+        dy = -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a)) / 16;
+        c1 = c2 = PINK;
+      } else {                                               // straight-edged five point star
+        const seg = i / n * 10, j = seg | 0, f = seg - j;
+        const pt = m => { const ang = m * Math.PI / 5 - Math.PI / 2, r = m % 2 ? .45 : 1.08; return [Math.cos(ang) * r, Math.sin(ang) * r]; };
+        const p0 = pt(j), p1 = pt(j + 1);
+        dx = p0[0] + (p1[0] - p0[0]) * f; dy = p0[1] + (p1[1] - p0[1]) * f; c1 = c2 = GOLD;
+      }
+      dz = dx * Math.sin(yaw) * .6; dx *= Math.cos(yaw); speed = rand(.98, 1.02); grav = S * .06; int = 2; wid = 2.5;
+    } else if (type === 'double') {
+      if (i % 3 === 0) { speed *= .5; c1 = c2 = col2; int = 1.9; }
+    } else if (type === 'willow' || type === 'kamuro') {
+      flag = TAIL | (type === 'kamuro' ? TWINKLE : 0);
+      drag = 1.7; grav = S * .15; life = rand(2.7, 3.7); c1 = GOLD; c2 = AMBER; wid = 1.7; int = 1.1;
+    } else if (type === 'palm') {
+      flag = TAIL; c1 = GOLD; c2 = AMBER; grav = S * .2; drag = 1.6; life = rand(1.8, 2.4); wid = 5; int = 1.8;
+    } else if (type === 'crossette') {
+      flag = SPLIT | TAIL; life = rand(.65, .8); wid = 3.2; int = 1.8; speed = rand(.75, 1);
+    } else if (type === 'glitter') { flag = TWINKLE; c1 = c2 = SILVER; int = 2.4; life = rand(1.7, 2.6); }
+    else if (type === 'crackle') { flag = CRACKLE; c1 = c2 = GOLD; life = rand(1, 1.5); }
+
+    const v = radius * drag * speed;
+    spark(x, y, 0, 0, 0, dx * v, dy * v, dz * v, life, c1, c2, drag, grav, wid, int, flag);
   }
 }
 
-/* ---------- "2027": prepared in advance so midnight does not stutter ---------- */
+/* ---------- "2027" in sparks ---------- */
+let digits = [];
 function prepareDigits() {
   const o = document.createElement('canvas');
   o.width = W; o.height = H;
@@ -107,31 +385,24 @@ function prepareDigits() {
   x.font = `900 ${size}px "Arial Black", Arial, sans-serif`;
   x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff';
   x.fillText('2027', W / 2, H * .48);
-  const data = x.getImageData(0, 0, o.width, o.height).data;
-  const gap = Math.max(4, Math.round(size / 30));
-
-  const dot = document.createElement('canvas');
-  dot.width = dot.height = 32;
-  const dx = dot.getContext('2d'), g = dx.createRadialGradient(16, 16, 0, 16, 16, 16);
-  g.addColorStop(0, '#fffbe0'); g.addColorStop(.25, '#ffd54a'); g.addColorStop(.45, 'rgba(255,150,0,.35)'); g.addColorStop(1, 'rgba(255,120,0,0)');
-  dx.fillStyle = g; dx.fillRect(0, 0, 32, 32);
-
+  const data = x.getImageData(0, 0, W, H).data;
+  const gap = Math.max(4, Math.round(size / 26));
   digits = [];
-  nc.clearRect(0, 0, W, H);
-  for (let py = 0; py < o.height; py += gap)
-    for (let px = 0; px < o.width; px += gap)
-      if (data[(py * o.width + px) * 4 + 3] > 128) {
-        digits.push([px, py]);
-        nc.drawImage(dot, px - gap, py - gap, gap * 2, gap * 2);
-      }
+  for (let py = 0; py < H; py += gap)
+    for (let px = 0; px < W; px += gap)
+      if (data[(py * W + px) * 4 + 3] > 128) digits.push([px, py, gap]);
   wish.style.top = (H * .48 - size * .5) + 'px';
 }
-
-function burstDigits() {
-  showDigits = true; flightAge = 0;
-  const skip = Math.max(1, Math.ceil(digits.length / 450));
-  flight = digits.filter((_, i) => i % skip === 0);
+function burstDigits(instant) {
+  const ox = W / 2, oy = H * .48;
+  for (const [x, y, gap] of digits)           // VX, VY hold the target; LIFE counts up
+    spark(ox, oy, 0, 0, 0, x - ox + rand(-.8, .8), y - oy + rand(-.8, .8), 0, instant ? 2 : 0, GOLD, WHITE, 0, 0, gap * .42, 1.05, DIGIT);
+  if (!instant) addLight(ox, oy, GOLD, 2.6, 1.6);
 }
+function clearDigits() {
+  for (let i = np - 1; i >= 0; i--) if (part[i * N + FLAG] === DIGIT) kill(i);
+}
+const kill = i => { np--; if (i !== np) part.copyWithin(i * N, np * N, (np + 1) * N); };
 
 /* ---------- sound: samples are built in small slices before they are needed ---------- */
 const SR = 22050;
@@ -297,7 +568,6 @@ function tone(freq, vol, len, at = 0) {
   o.connect(g); g.connect(master); o.start(t); o.stop(t + len);
 }
 
-const pick = a => a[Math.random() * a.length | 0];
 
 function sndLaunch(pan) {
   play(snd.lift, {vol: .5, pan, rate: rand(.9, 1.15), wet: .5});
@@ -308,196 +578,231 @@ function sndLaunch(pan) {
 function sndBoom(pan, type) {
   const far = Math.random(), at = .09 + far * .3;        // farther = later, quieter, duller
   play(pick(snd.boom), {vol: .9 - far * .4, pan, at, rate: rand(.82, 1.18), cut: 11000 - far * 8500, wet: .5 + far * .5});
-  if (['glitter', 'willow', 'kamuro', 'crossette'].includes(type))
+  if (['glitter', 'willow', 'kamuro', 'crossette', 'crackle'].includes(type))
     play(pick(snd.crackle), {vol: type === 'willow' || type === 'kamuro' ? .2 : .42, pan, at: at + .45, rate: rand(.85, 1.15)});
 }
 
-/* ---------- fireworks ---------- */
-function launch(type = TYPES[Math.random() * TYPES.length | 0], tx = rand(W * .12, W * .88), ty = rand(H * .1, H * .42), quiet = false) {
-  if (rockets.length > 14) return;
-  const x = tx + rand(-W * .12, W * .12);
-  rockets.push({x, y: WL, sx: x, tx, ty, t: 0, hue: rand(0, 360), type, trail: 0});
-  if (!quiet) sndLaunch(x / W * 2 - 1);
+/* ================= simulation + rendering ================= */
+let ni = 0;
+function emit(x0, y0, x1, y1, w, r, g, b) {
+  const o = ni++ * 8;
+  inst[o] = x0; inst[o + 1] = y0; inst[o + 2] = x1; inst[o + 3] = y1;
+  inst[o + 4] = w; inst[o + 5] = r; inst[o + 6] = g; inst[o + 7] = b;
 }
 
-// colours are grouped into a few dozen styles so each style is drawn in one stroke
-const styleOf = (hue, light) => light > 85 ? 36 : Math.round(((hue % 360) + 360) % 360 / 10) % 36;
-const COLORS = Array.from({length: 36}, (_, i) => `hsl(${i * 10},100%,64%)`).concat('#fff8e8');
-
-function spark(x, y, vx, vy, hue, life, o) {
-  if (sparks.length >= MAX) return;
-  const p = {x, y, px: x, py: y, vx, vy, k: styleOf(hue, o && o.light), life, max: life,
-    g: .032, drag: .968, w: 1, tail: 0, next: 0, split: false, twinkle: false, k2: -1};
-  if (o) { delete o.light; Object.assign(p, o); }
-  sparks.push(p);
-}
-
-function flash(x, y, hue) {
-  const el = flashEls[flashNo++ % flashEls.length];
-  el.style.background = `radial-gradient(closest-side, hsla(${hue},100%,60%,.34), hsla(${hue},100%,50%,0))`;
-  el.getAnimations().forEach(a => a.cancel());
-  const at = `translate(${x}px,${y}px)`;
-  el.animate([{opacity: 1, transform: at}, {opacity: 0, transform: at}], {duration: 750, easing: 'ease-out'});
-}
-
-function explode(x, y, hue, type) {
-  const k = Math.min(W, H) / 400 * (type === 'kamuro' ? 1.3 : 1);
-  flash(x, y, hue | 0);
-  sndBoom(x / W * 2 - 1, type);
-  const base = {palm: 16, crossette: 20, willow: 70, kamuro: 110, heart: 80, star: 80, chrys: 80}[type] || 110;
-  const n = Math.max(12, base * quality | 0);
-  const spin = rand(0, 6.28), tilt = rand(.25, .75), second = hue + rand(90, 200);
-  for (let i = 0; i < n; i++) {
-    const a = i / n * Math.PI * 2;
-    const z = 1 - 2 * (i + .5) / n, rr = Math.sqrt(1 - z * z), th = i * 2.39996 + spin;
-    const speed = rand(4.6, 5.2) * k;
-    let vx = Math.cos(th) * rr * speed, vy = Math.sin(th) * rr * speed;
-    let h = hue + rand(-8, 8), life = rand(60, 90);
-    const o = {w: z > 0 ? 1 : 0};                        // near sparks are thicker
-    if (type === 'peony') o.k2 = styleOf(second);
-    if (type === 'chrys') { o.tail = 7; life = rand(70, 95); }
-    if (type === 'ring') {
-      const cx = Math.cos(a) * 4.8 * k, cy = Math.sin(a) * 4.8 * k * tilt;
-      vx = cx * Math.cos(spin) - cy * Math.sin(spin); vy = cx * Math.sin(spin) + cy * Math.cos(spin);
-    }
-    if (type === 'star') {
-      const r = (3 + 1.9 * Math.cos(5 * a)) * k;
-      vx = Math.cos(a - Math.PI / 2) * r; vy = Math.sin(a - Math.PI / 2) * r; h = 48; o.g = .012;
-    }
-    if (type === 'heart') {
-      vx = 4.4 * Math.sin(a) ** 3 * k;
-      vy = -(13*Math.cos(a) - 5*Math.cos(2*a) - 2*Math.cos(3*a) - Math.cos(4*a)) * .27 * k;
-      h = 345; o.g = .012;
-    }
-    if (type === 'double' && i % 2) { vx *= .5; vy *= .5; h = second; }
-    if (type === 'willow' || type === 'kamuro') {
-      vx *= .8; vy *= .8; h = 40; life = rand(110, 160);
-      o.g = .03; o.drag = .962; o.w = 0; o.tail = 9; o.twinkle = type === 'kamuro';
-    }
-    if (type === 'palm') { h = 38; o.g = .06; o.w = 2; o.tail = 3; }
-    if (type === 'crossette') { vx *= .75; vy *= .75; life = rand(34, 44); o.split = true; o.w = 2; }
-    if (type === 'glitter') { o.twinkle = true; o.light = 90; }
-    spark(x, y, vx, vy, h, life, o);
-  }
-  for (let i = 0; i < 16; i++) spark(x, y, rand(-2, 2) * k, rand(-2, 2) * k, hue, rand(10, 18), {light: 94});
-}
-
-// f = how many 60fps frames passed, so speed is the same on every phone
-function update(f) {
+function step(dt, fresh) {
+  // fresh = share of light a still point adds this frame, so brightness is the same at 60 and 120 Hz
+  ni = 0;
   rockets = rockets.filter(r => {
-    r.t = Math.min(1, r.t + .014 * f);
-    const e = 1 - (1 - r.t) ** 2;
-    r.x = r.sx + (r.tx - r.sx) * e; r.y = WL + (r.ty - WL) * e;
-    if ((r.trail -= f) <= 0) {
-      r.trail = 1.5;
-      spark(r.x, r.y, rand(-.4, .4), rand(.4, 1.8), 40, rand(10, 24), {w: 0});
+    r.t = Math.min(1, r.t + dt / RISE);
+    const e = 1 - (1 - r.t) ** 2, px = r.x, py = r.y;
+    r.x = r.sx + (r.tx - r.sx) * e + Math.sin(r.wob + r.t * 22) * 1.6 * r.t;
+    r.y = HZ + (r.ty - HZ) * e;
+    if (ni < MAX) emit(px, py, r.x, r.y, 2.6, 1.1 * (1 - r.t * .6), .7 * (1 - r.t * .6), .3);
+    for (r.dust += dt * 110 * quality * (1 - r.t * .5); r.dust >= 1; r.dust--) {
+      const f = Math.random();
+      spark(px + (r.x - px) * f, py + (r.y - py) * f, 0, 0, 0, rand(-18, 18), rand(10, 70), 0, rand(.15, .6), GOLD, AMBER, 2, S * .12, 1.2, 1, TWINKLE);
     }
+    if ((r.smoke -= dt) <= 0) { r.smoke = .11; puff(r.x, r.y, S * .018, rand(2.5, 4), .25); }
     if (r.t < 1) return true;
-    explode(r.x, r.y, r.hue, r.type);
+    explode(r.x, r.y, r.type);
     return false;
   });
 
-  const d1 = Math.pow(.968, f), d2 = Math.pow(.962, f), born = [];
-  let n = 0, pops = 0;
-  for (const p of sparks) {
-    const d = p.drag === .968 ? d1 : d2;
-    p.px = p.x; p.py = p.y;
-    p.vx *= d; p.vy = p.vy * d + p.g * f;
-    p.x += p.vx * f; p.y += p.vy * f;
-    p.life -= f;
-    if (p.tail && (p.next -= f) <= 0 && p.life > p.max * .3) {
-      p.next = p.tail / quality;
-      born.push([p.x, p.y, p.k]);
+  const F = focal();
+  let pops = 0;
+  // backwards, so sparks born during this loop wait until next frame
+  for (let n = np - 1; n >= 0; n--) {
+    if (ni >= MAX) break;
+    const i = n * N, flag = part[i + FLAG];
+    const ox = part[i + SX], oy = part[i + SY];
+    let x, y;
+
+    if (flag === DIGIT) {
+      const t = part[i + LIFE] += dt;
+      const u = Math.min(1, t / 1.1), e = 1 - (1 - u) ** 3;
+      x = part[i + CX] + part[i + VX] * e + Math.sin(t * 3 + n) * .35;
+      y = part[i + CY] + part[i + VY] * e + Math.cos(t * 2.3 + n * 1.7) * .35;
+      part[i + SX] = x; part[i + SY] = y;
+      const tw = Math.sin(t * 7 + n * 12.9) ** 12;
+      const len = Math.hypot(x - ox, y - oy), w = part[i + WID];
+      const a = part[i + INT] * (fresh + (1 - fresh) * Math.min(1, len / w)) * (.75 + tw * 1.6);
+      emit(ox, oy, x, y, w, a, a * (.62 + tw * .3), a * (.2 + tw * .6));
+      continue;
     }
-    if (p.life > 0 && p.y < WL) sparks[n++] = p;
-    else if (p.split) {
-      if (pops++ < 3) play(snd.pop, {vol: .22, pan: p.x / W * 2 - 1, at: rand(.05, .2), rate: rand(.9, 1.3)});
-      for (let j = 0; j < 4; j++) born.push([p.x, p.y, (p.k + 6) % 36, j * Math.PI / 2 + .78]);
+
+    const life = part[i + LIFE] -= dt;
+    const drag = part[i + DRAG], d = Math.exp(-drag * dt);
+    const vx = part[i + VX] *= d, vy = part[i + VY] = part[i + VY] * d + part[i + GRAV] * dt, vz = part[i + VZ] *= d;
+    const px = part[i + X] += vx * dt, py = part[i + Y] += vy * dt, pz = part[i + Z] += vz * dt;
+    const k = F / (F + pz), cx = part[i + CX], cy = part[i + CY];
+    x = cx + px * k; y = cy + py * k;
+    part[i + SX] = x; part[i + SY] = y;
+    const age = part[i + LMAX] - life, frac = Math.max(0, life / part[i + LMAX]);
+
+    if (flag & TAIL) {                                       // burning crumbs left behind
+      part[i + EMIT] += dt * (flag & SPLIT ? 14 : 22) * quality;
+      if (part[i + EMIT] >= 1 && frac > .15) {
+        part[i + EMIT] -= 1;
+        spark(x, y, 0, 0, 0, rand(-9, 9), rand(-5, 14), 0, rand(.25, .8), GOLD, AMBER, 2.5, S * .09, 1.1, .6, TWINKLE);
+      }
     }
+
+    if (life <= 0 || y >= HZ) {
+      if (life <= 0 && (flag & SPLIT)) {
+        if (pops++ < 3) play(snd.pop, {vol: .22, pan: x / W * 2 - 1, at: rand(.05, .2), rate: rand(.9, 1.3)});
+        const v = S * .34, turn = rand(0, 1.57), c = [part[i + R], part[i + G], part[i + B]];
+        for (let j = 0; j < 4; j++) {
+          const a = turn + j * Math.PI / 2;
+          spark(x, y, 0, 0, 0, Math.cos(a) * v, Math.sin(a) * v, 0, rand(.6, .85), c, WHITE, 2.4, S * .11, 2.6, 1.7, TAIL);
+        }
+      }
+      if (life <= 0 && (flag & CRACKLE)) {
+        for (let j = 0; j < 3; j++)
+          spark(x + rand(-14, 14), y + rand(-14, 14), 0, 0, 0, 0, 0, 0, rand(.06, .45), WHITE, GOLD, 0, 0, rand(2, 4.5), 2.6, TWINKLE);
+      }
+      kill(n);
+      continue;
+    }
+
+    if ((flag & TWINKLE) && Math.sin(now * 38 + part[i + EMIT] * 40 + n * 7.1) < (frac < .6 ? .35 : -.4)) continue;
+
+    // white-hot at ignition, then pure colour, then a dying orange ember
+    const hot = Math.max(0, 1 - age / .16), mix = Math.min(1, Math.max(0, (.58 - frac) * 5));
+    let r = part[i + R] + (part[i + R2] - part[i + R]) * mix;
+    let g = part[i + G] + (part[i + G2] - part[i + G]) * mix;
+    let b = part[i + B] + (part[i + B2] - part[i + B]) * mix;
+    r += (1 - r) * hot; g += (.93 - g) * hot; b += (.8 - b) * hot;
+    const ember = Math.max(0, 1 - frac / .28);
+    r += (.9 - r) * ember; g += (.24 - g) * ember; b += (.04 - b) * ember;
+
+    const w = part[i + WID] * (.7 + .3 * k * k);
+    const len = Math.hypot(x - ox, y - oy);
+    let a = part[i + INT] * Math.min(1, frac * 2.4) * k * (1 + hot) * (fresh + (1 - fresh) * Math.min(1, len / w));
+    if (frac < .35 && Math.random() < .12) a *= 2.2;          // end-of-burn sputter
+    emit(ox, oy, x, y, w, r * a, g * a, b * a);
   }
-  sparks.length = n;
-  for (const [x, y, k, a] of born)
-    if (a === undefined) spark(x, y, rand(-.15, .15), rand(0, .3), k * 10, rand(12, 24), {w: 0, g: .012});
-    else spark(x, y, Math.cos(a) * 2.5, Math.sin(a) * 2.5, k * 10, 30);
 }
 
-const WIDTHS = [1.2, 2.2, 3.6];
-function render(f) {
-  c.globalCompositeOperation = 'destination-out';
-  c.globalAlpha = 1;
-  c.fillStyle = `rgba(0,0,0,${1 - Math.pow(.76, f)})`;
-  c.fillRect(0, 0, W, H);
-  c.globalCompositeOperation = 'lighter';
-  c.lineCap = 'round';
+function quad() { gl.bindVertexArray(emptyVAO); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+function into(t) { gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.f : null); gl.viewport(0, 0, t ? t.w : cv.width, t ? t.h : cv.height); }
+function bind(unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
 
-  const groups = new Map();
-  for (const p of sparks) {
-    if (p.twinkle && Math.random() < .3) continue;
-    const fade = p.life / p.max;
-    const color = p.k2 >= 0 && fade < .5 ? p.k2 : p.k;
-    const alpha = fade > .55 ? 3 : fade > .35 ? 2 : fade > .18 ? 1 : 0;
-    const key = color * 12 + alpha * 3 + p.w;
-    let path = groups.get(key);
-    if (!path) groups.set(key, path = new Path2D());
-    path.moveTo(p.px, p.py); path.lineTo(p.x + .01, p.y);
+function render(dt, decay) {
+  /* 1. fade the previous frame, add the new spark segments */
+  into(trailT);
+  gl.enable(gl.BLEND);
+  gl.useProgram(P.flat.p);
+  gl.blendFunc(gl.ZERO, gl.SRC_ALPHA);
+  gl.uniform4f(P.flat.u.color, 0, 0, 0, decay); quad();
+  if (!fmt.hdr) {                                             // 8-bit fallback: stop faint ghost trails
+    gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.uniform4f(P.flat.u.color, 1 / 255, 1 / 255, 1 / 255, 0); quad();
+    gl.blendEquation(gl.FUNC_ADD);
   }
-  for (const [key, path] of groups) {
-    const color = COLORS[key / 12 | 0], alpha = ((key % 12) / 3 | 0) / 4 + .25, w = WIDTHS[key % 3];
-    c.strokeStyle = color;
-    if (quality > .7) { c.globalAlpha = alpha * .14; c.lineWidth = w * 3.4; c.stroke(path); }  // soft glow
-    c.globalAlpha = alpha; c.lineWidth = w; c.stroke(path);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(P.spark.p); gl.uniform2f(P.spark.u.res, W, H);
+  gl.bindVertexArray(sparkVAO); gl.bindBuffer(gl.ARRAY_BUFFER, sparkBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, inst, 0, ni * 8);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, ni);
+
+  /* 2. lights and smoke */
+  lpos.fill(0); lcol.fill(0);
+  for (let i = lights.length - 1; i >= 0; i--) {
+    const l = lights[i];
+    l.power *= Math.exp(-l.fade * dt);
+    if (l.power < .01) { lights.splice(i, 1); continue; }
+    lpos[i * 3] = l.x; lpos[i * 3 + 1] = l.y; lpos[i * 3 + 2] = l.power;
+    lcol.set(l.col, i * 3);
+  }
+  let m = 0;
+  for (let i = puffs.length - 1; i >= 0; i--) {
+    const p = puffs[i];
+    p.age += dt;
+    if (p.age >= p.life) { puffs.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.spin * dt; p.size += S * .012 * dt;
+    let r = .012, g = .015, b = .024;
+    for (const l of lights) {
+      const dx = (p.x - l.x) / (S * .3), dy = (p.y - l.y) / (S * .3), k = l.power * .11 / (1 + (dx * dx + dy * dy) * 2);
+      r += l.col[0] * k; g += l.col[1] * k; b += l.col[2] * k;
+    }
+    const a = p.alpha * Math.min(1, p.age * 2.5) * (1 - p.age / p.life);
+    smokeInst.set([p.x, p.y, p.size, p.rot, r, g, b, a], m++ * 8);
+  }
+  into(smokeT);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(P.smoke.p); gl.uniform2f(P.smoke.u.res, W, H); bind(0, noiseTex);
+  gl.bindVertexArray(smokeVAO); gl.bindBuffer(gl.ARRAY_BUFFER, smokeBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, smokeInst, 0, m * 8);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, m);
+
+  /* 3. bloom: shrink, then add back up */
+  gl.useProgram(P.copy.p); gl.disable(gl.BLEND);
+  let src = trailT;
+  for (const t of mips) {
+    into(t); bind(0, src.t);
+    gl.uniform2f(P.copy.u.px, 1 / src.w, 1 / src.h); gl.uniform1f(P.copy.u.gain, 1); quad();
+    src = t;
+  }
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  for (let i = mips.length - 1; i > 0; i--) {
+    into(mips[i - 1]); bind(0, mips[i].t);
+    gl.uniform2f(P.copy.u.px, .7 / mips[i].w, .7 / mips[i].h); gl.uniform1f(P.copy.u.gain, .82); quad();
   }
 
-  c.fillStyle = '#fff2b0'; c.globalAlpha = 1;
-  if (flight.length) {
-    flightAge += f;
-    const t = Math.min(1, flightAge / 60), e = 1 - (1 - t) ** 3;
-    for (const [x, y] of flight) c.fillRect(W / 2 + (x - W / 2) * e - 1.5, H * .48 + (y - H * .48) * e - 1.5, 3, 3);
-    if (t > .6) num.classList.add('show');
-    if (t === 1) flight = [];
-  } else if (showDigits && digits.length) {
-    for (let i = 0; i < 3; i++) { const [x, y] = pick(digits); c.fillRect(x - 1.5, y - 1.5, 3, 3); }
-  }
-  c.globalAlpha = 1;
+  /* 4. final image: sky, stars, smoke, glow, city, water */
+  gl.disable(gl.BLEND);
+  into(null);
+  const s = P.scene;
+  gl.useProgram(s.p);
+  [trailT.t, mips[0].t, smokeT.t, cityTex].forEach((t, i) => bind(i, t));
+  ['trail', 'bloom', 'smoke', 'city'].forEach((n, i) => gl.uniform1i(s.u[n], i));
+  gl.uniform2f(s.u.res, W, H); gl.uniform1f(s.u.hz, HZ); gl.uniform1f(s.u.time, now % 1000);
+  gl.uniform3fv(s.u.lp, lpos); gl.uniform3fv(s.u.lc, lcol);
+  quad();
 }
 
-let reflected = false;
-function reflect(now) {
-  if ((reflected = !reflected)) return;                  // every second frame is enough
-  const w = water.width, h = water.height, rows = 10, sh = h / rows;
-  wc.clearRect(0, 0, w, h);
-  wc.globalAlpha = .7;
-  for (let i = 0; i < rows; i++) {
-    const srcH = WL / rows * D, srcY = (WL - (i + 1) * WL / rows) * D;
-    wc.setTransform(1, 0, 0, -1, Math.sin(i * 1.7 + now / 280) * (1 + i * .3), (i + 1) * sh);
-    wc.drawImage(fx, 0, srcY, fx.width, srcH, 0, 0, w, sh * .8);
-  }
-  wc.setTransform(1, 0, 0, 1, 0, 0);
+function resize() {
+  // phones fire resize when the address bar slides; ignore those
+  if (innerWidth === W && Math.abs(innerHeight - H) < 140) return;
+  const hadDigits = part.subarray(0, np * N).some((v, i) => i % N === FLAG && v === DIGIT);
+  W = innerWidth; H = innerHeight; S = Math.min(W, H * .8); HZ = Math.round(H * .84);
+  D = Math.min(devicePixelRatio || 1, 2, Math.sqrt(2300000 / (W * H)));
+  cv.width = Math.round(W * D); cv.height = Math.round(H * D);
+  [trailT, smokeT, ...mips].forEach(drop);
+  trailT = target(cv.width, cv.height);
+  smokeT = target(Math.max(1, cv.width >> 2), Math.max(1, cv.height >> 2));
+  mips = [1, 2, 3, 4, 5].map(i => target(Math.max(1, cv.width >> i), Math.max(1, cv.height >> i)));
+  drawCity();
+  prepareDigits();
+  np = 0; rockets = []; puffs.length = lights.length = 0;
+  if (hadDigits) burstDigits(true);
 }
 
-let last = performance.now();
-function draw(now) {
-  const dt = Math.max(0, Math.min(now - last, 50)); last = now;
-  // lower the spark count on slower phones, raise it again when there is headroom
-  frameAvg += (dt - frameAvg) * .05;
-  if (frameAvg > 21) quality = Math.max(.45, quality - .01);
-  else if (frameAvg < 18) quality = Math.min(1, quality + .002);
-  const f = dt / 16.67;
-  if (f > 0) { update(f); render(f); reflect(now); }
+let last = performance.now(), ambient = 1.2;
+function draw(t) {
   requestAnimationFrame(draw);
+  const ms = Math.max(0, Math.min(t - last, 50)); last = t;
+  if (!ms || gl.isContextLost()) return;
+  const dt = ms / 1000;
+  now += dt;
+  frameAvg += (ms - frameAvg) * .05;                          // thin out sparks on slow phones
+  if (frameAvg > 20) quality = Math.max(.4, quality - .006);
+  else if (frameAvg < 17.5) quality = Math.min(1, quality + .002);
+  if (ambient > 0 && (ambient -= dt) <= 0) { launch(pick(['peony', 'chrys', 'willow']), W * rand(.3, .7), H * rand(.18, .3), true); ambient = 2.8; }
+  const decay = Math.exp(-dt / .085);
+  step(dt, 1 - decay);
+  render(dt, decay);
 }
-addEventListener('resize', resize);
-resize();
-requestAnimationFrame(draw);
 
-/* ---------- show ---------- */
+/* ================= show ================= */
 const later = (fn, ms) => timers.push(setTimeout(fn, ms));
 
 btn.onclick = () => {
-  timers.forEach(clearTimeout); timers = [];
+  timers.forEach(clearTimeout); timers = []; ambient = 0;
   btn.style.display = 'none'; $('hint').style.display = 'none';
-  wish.classList.remove('show'); num.classList.remove('show');
-  wish.textContent = ''; showDigits = false; flight = [];
+  wish.classList.remove('show'); wish.textContent = ''; clearDigits();
   initAudio();
   ring.classList.remove('run'); void ring.getBoundingClientRect(); ring.classList.add('run');
 
@@ -510,16 +815,14 @@ btn.onclick = () => {
     tone(i < 7 ? 660 : 990, .16, .18);
   }, i * 1000);
 
-  for (let t = 300, i = 0; t < 7800; i++) {              // build-up
+  for (let t = 300, i = 0; t < 7800; i++) {                   // build-up
     later(() => launch(TYPES[i % TYPES.length]), t);
     if (t > 4500) later(launch, t + 180);
     t += t < 4500 ? 900 : 700;
   }
-
-  later(() => {                                          // bursts exactly at zero
+  later(() => {                                               // bursts exactly at zero
     [.2, .5, .8].forEach((x, i) => launch(['chrys', 'kamuro', 'double'][i], W * x, H * (i === 1 ? .18 : .28)));
-  }, 8800);
-
+  }, 10000 - RISE * 1000);
   later(() => {
     count.textContent = '';
     ring.classList.remove('run');
@@ -530,19 +833,32 @@ btn.onclick = () => {
   }, 10000);
 
   for (let t = 11500, i = 0; t < 15500; t += 550, i++) later(() => launch(TYPES[i % TYPES.length]), t);
+  for (let i = 0; i < 16; i++)                                // grand finale
+    later(() => launch(i % 3 ? 'kamuro' : 'glitter', W * (.14 + .12 * (i * 3 % 7)), H * rand(.1, .34), i % 2 === 1), 16000 + i * 130);
 
-  for (let i = 0; i < 7; i++)                            // golden finale
-    later(() => launch(i % 3 ? 'kamuro' : 'glitter', W * (.14 + .12 * i), H * rand(.12, .3), i % 2 === 1), 16000 + i * 170);
-
-  later(() => { btn.textContent = '🔁 Launch again'; btn.style.display = ''; }, 19000);
+  later(() => { btn.textContent = '🔁 Launch again'; btn.style.display = ''; ambient = 4; }, 20000);
 };
 
 addEventListener('pointerdown', e => {
-  if (e.target === btn) return;
+  if (e.target === btn || !gl) return;
   initAudio();
   $('hint').style.display = 'none';
-  launch(undefined, e.clientX, Math.min(e.clientY, WL * .8));
+  launch(undefined, e.clientX, Math.min(e.clientY, HZ * .8));
 });
+
+if (gl) {
+  initGL();
+  addEventListener('resize', resize);
+  resize();
+  cv.addEventListener('webglcontextlost', e => e.preventDefault());
+  cv.addEventListener('webglcontextrestored', () => {
+    initGL(); trailT = smokeT = cityTex = null; mips = []; W = 0; resize();
+  });
+  requestAnimationFrame(draw);
+} else {
+  btn.style.display = 'none';
+  $('hint').textContent = 'This show needs WebGL2. Please open it in a recent browser.';
+}
 </script>
 </body>
 </html>
