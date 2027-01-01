@@ -50,11 +50,12 @@ const clamp = (v, a, z) => v < a ? a : v > z ? z : v;
 
 // quality tiers: a weak device lowers resolution, smoke and bloom, not the show itself
 const TIERS = [
+  {pixels: 8300000, dpr: 3,    smokeDiv: 4, mips: 5, puffs: 160},   // up to 4K
   {pixels: 2000000, dpr: 2,    smokeDiv: 4, mips: 5, puffs: 160},
   {pixels: 1400000, dpr: 1.5,  smokeDiv: 4, mips: 4, puffs: 110},
   {pixels:  900000, dpr: 1.25, smokeDiv: 6, mips: 3, puffs: 70}
 ];
-let tier = (navigator.deviceMemory || 8) <= 3 || (navigator.hardwareConcurrency || 8) <= 4 ? 1 : 0;
+let tier = (navigator.deviceMemory || 8) <= 3 || (navigator.hardwareConcurrency || 8) <= 4 ? 2 : 0;
 let W = 0, H = 0, D = 1, S = 0, HZ = 0, now = 0, wind = 0;
 let quality = 1, frameAvg = 16.7, slowFor = 0, timers = [];
 
@@ -84,7 +85,7 @@ const SPARK_FS = HEAD + `in vec2 q; in float len; in float rad; in vec3 col; out
 void main(){
   float d = length(vec2(q.x - clamp(q.x, 0., len), q.y)) / rad;
   float g = max(0., exp(-d*d*5.) - .0067);
-  o = vec4(col*g + vec3(dot(col, vec3(.3))) * g*g*g*.35, 1);   // white-hot core inside a coloured halo
+  o = vec4(col*g + vec3(dot(col, vec3(.3))) * g*g*g*.35 + col*exp(-d*d*28.)*.3, 1);   // white-hot core inside a coloured halo
 }`;
 
 // sky glow around bursts, computed at low resolution
@@ -119,7 +120,9 @@ void main(){
   float r = length(k + (vec2(n1.r, n2.g)-.5)*1.1);
   float a = smoothstep(1., .1, r) * (1.-smoothstep(.8, 1., max(abs(k.x), abs(k.y))))
           * smoothstep(.2, .72, n1.g*.55 + n2.r*.45) * par2.y;
-  float shade = clamp(.8 + (n2.g - n1.r)*1.5, .35, 1.6);
+  float fine = texture(noiseTex, k*1.1 + n2*.3 + seed).r;
+  a = min(1., a*(.7 + .6*fine));
+  float shade = clamp(.8 + (n2.g - n1.r)*1.5 + (fine-.5)*.6 - k.y*.15, .35, 1.7);
   o = vec4(lit*shade*a, a);
 }`;
 
@@ -192,6 +195,10 @@ void main(){
     float glint = clamp(.75 + w*1.9, .15, 1.7);
     c = skyBase(1. - depth*.5)*.45 + r*mix(1.05, .6, depth)*glint*vec3(.86,.92,1.);
     c += texture(haze, fb(vec2(p.x + dx*2., hz*.55))).rgb * glint * .5;
+    for(int i=0;i<${LIGHTS};i++){
+      float ox = (p.x + dx*1.8 - lp[i].x)/(14. + depth*90.);
+      c += lc[i]*lp[i].z*exp(-ox*ox)*smoothstep(.55, 1.4, glint + w)*(1. - depth*.6)*.16;
+    }
     c = mix(c, ct.rgb*glint*.8 + c*.35, ct.a*(1. - depth*.55));
     c += vec3(.01,.013,.022)*exp(-d*.5);                        // waterline
   }
@@ -317,6 +324,11 @@ function allocate(keepTrails) {
    4. CITY SKYLINE (drawn once per size)
    ===================================================================== */
 function drawCity() {
+  // fixed seed: the same screen size always gets the same skyline
+  let seed = 918273645;
+  const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  const rand = (a, z) => a + rnd() * (z - a);
+  const pick = a => a[rnd() * a.length | 0];
   const o = document.createElement('canvas');
   o.width = cv.width; o.height = cv.height;
   const x = o.getContext('2d'); x.scale(D, D);
@@ -324,17 +336,17 @@ function drawCity() {
   for (const [col, mist, lo, hi, lit, glow] of [
     ['#0b1020', '#171a30', .055, .15, .07, .35], ['#060912', '#0e1122', .03, .105, .11, .65], ['#020307', '#05060c', .012, .07, .17, 1]]) {
     for (let bx = rand(-20, 0); bx < W;) {
-      const w = rand(16, 48), h = H * rand(lo, hi) * (Math.random() < .08 ? 1.45 : 1), top = HZ - h;
+      const w = rand(16, 48), h = H * rand(lo, hi) * (rnd() < .08 ? 1.45 : 1), top = HZ - h;
       const g = x.createLinearGradient(0, top, 0, HZ);
       g.addColorStop(0, col); g.addColorStop(1, mist);
       x.fillStyle = g; x.fillRect(bx, top, w, h);
       x.fillStyle = col;
-      if (Math.random() < .35) x.fillRect(bx + w * .22, top - 7, w * .5, 7);
-      if (Math.random() < .14) { x.fillRect(bx + w * .5, top - 20, 1, 20); x.fillStyle = '#ff3b30'; x.fillRect(bx + w * .5 - .5, top - 21, 2, 2); }
+      if (rnd() < .35) x.fillRect(bx + w * .22, top - 7, w * .5, 7);
+      if (rnd() < .14) { x.fillRect(bx + w * .5, top - 20, 1, 20); x.fillStyle = '#ff3b30'; x.fillRect(bx + w * .5 - .5, top - 21, 2, 2); }
       x.globalAlpha = glow;
       for (let i = 4; i < w - 4; i += 5)
         for (let j = 6; j < h - 5; j += 7)
-          if (Math.random() < lit) { x.fillStyle = pick(['#a8802f', '#d0a452', '#8098b4', '#6e5420']); x.fillRect(bx + i, top + j, 2, 2.5); }
+          if (rnd() < lit) { x.fillStyle = pick(['#a8802f', '#d0a452', '#8098b4', '#6e5420']); x.fillRect(bx + i, top + j, 2, 2.5); }
       x.globalAlpha = 1;
       bx += w + rand(0, 4);
     }
@@ -359,7 +371,7 @@ const X = 0, Y = 1, Z = 2, VX = 3, VY = 4, VZ = 5, SX = 6, SY = 7, CX = 8, CY = 
       R = 12, G = 13, B = 14, R2 = 15, G2 = 16, B2 = 17, DRAG = 18, GRAV = 19, WID = 20, INT = 21, FLAG = 22, SEED = 23;
 const TWINKLE = 1, CRACKLE = 2, SPLIT = 4, TAIL = 8, DIGIT = 16, LONG = 32, TIP = 64, BRANCH = 128;
 const part = new Float32Array(MAX * N), acc = new Float32Array(MAX);
-const instS = new Float32Array((MAX + MAXROCKET) * 8), instL = new Float32Array((MAX + MAXROCKET) * 8);
+const instS = new Float32Array((MAX + MAXROCKET * 2) * 8), instL = new Float32Array((MAX + MAXROCKET) * 8);
 let np = 0, ns = 0, nl = 0;
 const focal = () => S * 1.5;
 
@@ -383,7 +395,7 @@ const kill = i => { np--; if (i !== np) { part.copyWithin(i * N, np * N, (np + 1
 const RED = [1, .09, .06], GREEN = [.1, 1, .3], BLUE = [.14, .3, 1], GOLD = [1, .58, .16], SILVER = [.82, .88, 1],
       PURPLE = [.6, .18, 1], PINK = [1, .2, .5], AMBER = [1, .34, .035], AQUA = [.09, .8, .95], WHITE = [1, .95, .85];
 const SHELLS = [RED, GREEN, BLUE, GOLD, SILVER, PURPLE, PINK, AQUA, AMBER];
-const TYPES = ['peony', 'chrys', 'ring', 'heart', 'willow', 'double', 'palm', 'crossette', 'star', 'glitter', 'crackle', 'kamuro', 'brocade', 'dahlia', 'triple'];
+const TYPES = ['peony', 'chrys', 'ring', 'heart', 'willow', 'double', 'palm', 'crossette', 'star', 'glitter', 'crackle', 'kamuro', 'brocade', 'dahlia', 'triple', 'rainbow', 'saturn', 'spiral', 'rain', 'silver'];
 
 const lpos = new Float32Array(LIGHTS * 4), lcol = new Float32Array(LIGHTS * 3), lrgb = new Float32Array(LIGHTS * 3);
 const lpow = new Float32Array(LIGHTS), lfade = new Float32Array(LIGHTS);
@@ -418,7 +430,7 @@ const breaks = Array.from({length: 32}, () => ({on: false}));
 
 function launch(type = pick(TYPES), tx = rand(W * .12, W * .88), ty = rand(H * .1, H * .42), quiet = false, depth = rand(.76, 1.16)) {
   const r = rockets.find(r => !r.on);
-  if (!r) return;
+  if (!r || document.hidden) return;
   const x = tx + rand(-W * .1, W * .1);
   Object.assign(r, {on: true, x, y: HZ, sx: x, tx, ty, born: performance.now(), type, depth, wob: rand(0, 6.28), smoke: 0, dust: 0});
   addLight(x, HZ, AMBER, .3, 7);
@@ -427,12 +439,12 @@ function launch(type = pick(TYPES), tx = rand(W * .12, W * .88), ty = rand(H * .
 
 // n directions spread evenly over a sphere (golden angle)
 function sphere(cx, cy, n, radius, drag, fn) {
-  const spin = rand(0, 6.28), roll = rand(0, 6.28), c = Math.cos(roll), s = Math.sin(roll);
+  const spin = rand(0, 6.28), roll = rand(0, 6.28), c = Math.cos(roll), s = Math.sin(roll), ex = rand(.92, 1.08);
   for (let i = 0; i < n; i++) {
     const uz = 1 - 2 * (i + .5) / n, rr = Math.sqrt(1 - uz * uz), th = i * 2.39996 + spin;
     const x = Math.cos(th) * rr, y = Math.sin(th) * rr;
     // tip the sphere so the spiral never lines up with the camera
-    fn(x * c - uz * s, y, x * s + uz * c, radius * drag * rand(.92, 1.06), i);
+    fn((x * c - uz * s) * ex, y * (2 - ex), x * s + uz * c, radius * drag * (Math.random() < .05 ? rand(1.08, 1.28) : rand(.86, 1.08)), i);
   }
 }
 const crowd = () => np > MAX * .55 ? .55 : 1;
@@ -448,7 +460,7 @@ function explode(x, y, type, depth = 1) {
   let col2 = pick(SHELLS); if (col2 === col) col2 = WHITE;
   const radius = S * .29 * depth * rand(.92, 1.08);
   const golden = type === 'willow' || type === 'kamuro' || type === 'palm' || type === 'brocade' || type === 'crackle';
-  const light = golden ? GOLD : type === 'heart' ? PINK : type === 'glitter' ? SILVER : col;
+  const light = golden ? GOLD : type === 'heart' ? PINK : /^(glitter|rain|silver)$/.test(type) ? SILVER : col;
   const grand = type === 'kamuro' ? 1.35 : 1;
   addLight(x, y, light, 2.3 * depth * grand, golden ? 1.9 : 2.7);
   sndBoom(x / W * 2 - 1, type, clamp((1.16 - depth) / .4, 0, 1));
@@ -459,7 +471,7 @@ function explode(x, y, type, depth = 1) {
     const a = rand(0, 6.28), v = rand(.2, 1.1) * radius * 3;
     spark(x, y, Math.cos(a) * v, Math.sin(a) * v, 0, rand(.07, .24), WHITE, AMBER, 4, 0, 1.5 * w, 1, 0);
   }
-  const puffs = tier < 2 ? 6 : 3;                                                          // dense core smoke
+  const puffs = tier < 3 ? 6 : 3;                                                          // dense core smoke
   for (let i = 0; i < puffs; i++)
     puff(x + rand(-.55, .55) * radius, y + rand(-.5, .5) * radius, radius * rand(.3, .55) * grand, rand(7, 11), .72, light, rand(.07, .13), rand(-3, 5), rand(-9, -2));
   for (let i = 0; i < puffs >> 1; i++)                                                     // thin, faster outer haze
@@ -546,6 +558,35 @@ function explode(x, y, type, depth = 1) {
       if (type === 'triple') queueBreak(.7, x, y, pick([WHITE, GOLD, AQUA]), radius * 1.3, depth, 150);
       break;
     }
+    case 'rainbow': {
+      const hues = [RED, AMBER, GOLD, GREEN, BLUE, PURPLE];
+      sphere(x, y, amount(300, depth), radius * 1.1, 1.8, (dx, dy, dz, v) => {
+        const c = hues[Math.min(5, (Math.atan2(dy, dx) / 6.2832 + .5) * 6 | 0)];
+        spark(x, y, dx * v, dy * v, dz * v, rand(2, 3), c, c, 1.8, S * .14, 2.2 * w, .8 * I, LONG | TIP);
+      });
+      break;
+    }
+    case 'saturn':
+      plainBreak(x, y, col, col, radius * .6, depth, 220);
+      for (let i = 0; i < 120; i++) {
+        const a = i / 120 * 6.2832, px = Math.cos(a), py = Math.sin(a) * .28, v = radius * 2.5;
+        spark(x, y, (px * .94 - py * .34) * v, (px * .34 + py * .94) * v, 0, rand(1.6, 1.9), col2, col2, 2.2, S * .06, 2.6 * w, 1.6 * I, 0);
+      }
+      break;
+    case 'spiral':
+      for (let i = 0; i < 110; i++) {
+        const j = i / 5 | 0, a = i % 5 * 1.2566 + j * .11, v = radius * 2.2 * (.25 + j * .04);
+        spark(x, y, Math.cos(a) * v, Math.sin(a) * v, 0, rand(1.1, 1.4), col, col2, 2.2, S * .07, 2.8 * w, 1.5 * I, TAIL, j * .022);
+      }
+      break;
+    case 'rain':
+      sphere(x, y, amount(260, depth), radius * .85, 2.4, (dx, dy, dz, v) =>
+        spark(x, y, dx * v, dy * v, dz * v, rand(2.6, 4), SILVER, WHITE, 2.4, S * .2, 1.7 * w, .8 * I, LONG | TWINKLE));
+      break;
+    case 'silver':
+      sphere(x, y, amount(320, depth), radius, 2.1, (dx, dy, dz, v) =>
+        spark(x, y, dx * v, dy * v, dz * v, rand(.7, 1.6), SILVER, WHITE, 2.1 * rand(.85, 1.15), S * .12, 1.5 * w, .7 * I, CRACKLE));
+      break;
     default:            // peony: a clean, round colour sphere
       plainBreak(x, y, col, col2, radius, depth, 520);
   }
@@ -763,9 +804,10 @@ function sndLaunch(pan) {
 }
 
 function sndBoom(pan, type, far = Math.random()) {
-  const at = .09 + far * .3;        // farther = later, quieter, duller
+  const at = .09 + far * .3;
+  play(snd.lift, {vol: .45 - far * .25, pan, at, rate: rand(.42, .55), cut: 400});        // farther = later, quieter, duller
   play(pick(snd.boom), {vol: .9 - far * .4, pan, at, rate: rand(.82, 1.18), cut: 11000 - far * 8500, wet: .5 + far * .5});
-  if (['glitter', 'willow', 'kamuro', 'crossette', 'crackle', 'brocade'].includes(type))
+  if (['glitter', 'willow', 'kamuro', 'crossette', 'crackle', 'brocade', 'silver', 'rain'].includes(type))
     play(pick(snd.crackle), {vol: type === 'willow' || type === 'kamuro' ? .2 : .42, pan, at: at + .45, rate: rand(.85, 1.15)});
 }
 
@@ -787,12 +829,13 @@ function stepRockets(dt, clock) {
     const dim = (1 - t * .65) * r.depth;
     segment(instS, ns++ * 8, px, py, r.x, r.y, 3 * r.depth, 1.5 * dim, .95 * dim, .42 * dim);
     segment(instL, nl++ * 8, px, py, r.x, r.y, 2.4 * r.depth, .3 * dim, .15 * dim, .04 * dim);
+    segment(instS, ns++ * 8, r.x, r.y, r.x, r.y + .1, 6 * r.depth, .5 * dim, .35 * dim, .18 * dim);
     for (r.dust += dt * 130 * quality * (1 - t * .5); r.dust >= 1; r.dust--) {
       const f = Math.random();
       spark(px + (r.x - px) * f, py + (r.y - py) * f, rand(-20, 20), rand(10, 75), 0, rand(.18, .75), GOLD, AMBER, 2, S * .13, 1.2, .9, TWINKLE);
     }
     if ((r.smoke -= dt) <= 0) {
-      r.smoke = tier < 2 ? .1 : .2;
+      r.smoke = tier < 3 ? .1 : .2;
       puff(r.x, r.y, S * .016 * r.depth, rand(3, 5.5), .42, AMBER, .012, rand(-2, 6), rand(-4, 3));
     }
     if (t === 1) { r.on = false; explode(r.x, r.y, r.type, r.depth); }
@@ -1098,7 +1141,9 @@ btn.onclick = () => {
   volley(19800, [['kamuro', .16, .24, false, 1.08], ['brocade', .34, .14, true], ['kamuro', .5, .2, false, 1.16], ['brocade', .66, .14, true],
     ['kamuro', .84, .24, true, 1.08], ['crackle', .28, .36, true], ['crackle', .72, .36, true], ['chrys', .5, .08, false, .85]]);
 
-  later(() => { btn.textContent = '🔁 Launch again'; btn.style.display = ''; ambient = 6; }, 23500);
+  later(() => { btn.textContent = '🔁 Launch again'; btn.style.display = ''; ambient = 6; }, 25500);
+  volley(20900, [['saturn', .2, .22, false, 1], ['kamuro', .5, .18, false, 1.16], ['rainbow', .8, .22, true, 1],
+    ['silver', .35, .34, true], ['spiral', .65, .34, true]]);
 };
 
 addEventListener('pointerdown', e => {
